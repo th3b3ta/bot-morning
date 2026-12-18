@@ -2,11 +2,13 @@ import asyncio
 from collections import OrderedDict
 from datetime import datetime
 import hashlib
+import hmac
 import html
 import json
 import logging
 import os
 import random
+import time
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher
@@ -30,6 +32,32 @@ ALLOWED_USERS = {
 
 TIMEZONE = ZoneInfo("Europe/Kyiv")
 DB_FILE = "morning_db.json"
+
+OVERLAY_KEY = os.getenv("OVERLAY_KEY", "")
+MAX_SAVEMOD_EVENTS = 30
+savemod_events: list[dict] = []
+_event_seq = 0
+
+
+def log_savemod_event(
+    owner_id: int, kind: str, sender: str, text: str
+):
+    global _event_seq
+    if owner_id != ADMIN_ID:
+        return
+    _event_seq += 1
+    savemod_events.append(
+        {
+            "id": _event_seq,
+            "kind": kind,  # "deleted" | "edited" | "saved"
+            "sender": sender,
+            "text": (text or "")[:300],
+            "ts": int(time.time()),
+        }
+    )
+    if len(savemod_events) > MAX_SAVEMOD_EVENTS:
+        del savemod_events[:-MAX_SAVEMOD_EVENTS]
+
 
 # Окно отправки: с 07:00 до 07:59
 START_HOUR = 7
@@ -376,6 +404,12 @@ async def on_business_message(message: Message):
                     await send_saved_media(
                         account_owner_id, header, rep_text, media_type, file_id
                     )
+                    log_savemod_event(
+                        account_owner_id,
+                        "saved",
+                        sender_name,
+                        rep.text or rep.caption or f"[{media_type}]",
+                    )
                 except Exception as e:
                     logging.error(f"Ошибка сохранения реплая: {e}")
             elif is_stealth_trigger:
@@ -662,6 +696,12 @@ async def on_edited_business_message(message: Message):
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
+            log_savemod_event(
+                account_owner_id,
+                "edited",
+                old_data["sender_name"],
+                f"Было: {old_data['text']}\nСтало: {new_text}",
+            )
         except Exception as e:
             logging.error(f"Ошибка пересылки изменённого сообщения: {e}")
 
@@ -693,6 +733,12 @@ async def on_deleted_business_messages(event: BusinessMessagesDeleted):
         try:
             await send_saved_media(
                 account_owner_id, header, text, data["media_type"], data["file_id"]
+            )
+            log_savemod_event(
+                account_owner_id,
+                "deleted",
+                data["sender_name"],
+                data["text"] or (f"[{data['media_type']}]" if data["media_type"] else ""),
             )
         except Exception as e:
             logging.error(f"Ошибка пересылки удалённого сообщения: {e}")
@@ -944,13 +990,96 @@ async def morning_scheduler():
         await asyncio.sleep(30)
 
 
+def _check_overlay_auth(request) -> web.Response | None:
+    if not OVERLAY_KEY:
+        return web.json_response({"error": "OVERLAY_KEY не задан в Render"}, status=503)
+    got = request.headers.get("X-Overlay-Key", "")
+    if not hmac.compare_digest(got.encode("utf-8"), OVERLAY_KEY.encode("utf-8")):
+        return web.json_response({"error": "Unauthorized"}, status=403)
+    return None
+
+
 async def handle(request):
     return web.Response(text="Morning bot is alive!")
+
+
+async def api_state(request):
+    err = _check_overlay_auth(request)
+    if err:
+        return err
+    my_data = db["users"].get(str(ADMIN_ID), {"targets": {}, "connection_id": None})
+    fr_data = db["users"].get(str(FRIEND_ID), {"targets": {}, "connection_id": None})
+    targets = [
+        {"id": tid, "name": info["name"], "last_sent": info.get("last_sent", "")}
+        for tid, info in my_data.get("targets", {}).items()
+    ]
+    return web.json_response(
+        {
+            "ok": True,
+            "ts": int(time.time()),
+            "window": f"{START_HOUR:02d}:00-{START_HOUR:02d}:{WINDOW_MINUTES - 1:02d}",
+            "connected": bool(my_data.get("connection_id")),
+            "friend_connected": bool(fr_data.get("connection_id")),
+            "cache_count": sum(1 for k in msg_cache if k[0] == ADMIN_ID),
+            "targets": targets,
+            "phrases": list(get_phrases()),
+            "events": list(savemod_events),
+        }
+    )
+
+
+async def api_phrase_add(request):
+    err = _check_overlay_auth(request)
+    if err:
+        return err
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "Неверный JSON"}, status=400)
+    new_phrase = str(body.get("phrase", "")).strip()
+    if not new_phrase:
+        return web.json_response({"error": "Пустая фраза"}, status=400)
+    phrases = list(get_phrases())
+    phrases.append(new_phrase)
+    save_phrases(phrases)
+    return web.json_response({"ok": True, "phrases": phrases})
+
+
+async def api_phrase_del(request):
+    err = _check_overlay_auth(request)
+    if err:
+        return err
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "Неверный JSON"}, status=400)
+    try:
+        idx = int(body.get("index", 0)) - 1
+    except (TypeError, ValueError):
+        return web.json_response({"error": "Неверный номер"}, status=400)
+    phrases = list(get_phrases())
+    if not (0 <= idx < len(phrases)):
+        return web.json_response({"error": "Нет фразы с таким номером"}, status=404)
+    phrases.pop(idx)
+    save_phrases(phrases)
+    return web.json_response({"ok": True, "phrases": phrases})
+
+
+async def api_test(request):
+    err = _check_overlay_auth(request)
+    if err:
+        return err
+    await run_test_for_user(ADMIN_ID, ADMIN_ID)
+    return web.json_response({"ok": True})
 
 
 async def web_server():
     app = web.Application()
     app.router.add_get("/", handle)
+    app.router.add_get("/api/state", api_state)
+    app.router.add_post("/api/phrases/add", api_phrase_add)
+    app.router.add_post("/api/phrases/del", api_phrase_del)
+    app.router.add_post("/api/test", api_test)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", 10000))
